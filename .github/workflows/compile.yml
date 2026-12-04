@@ -1,3 +1,4 @@
+
 name: Compile Dynamic Library
 
 on:
@@ -8,10 +9,12 @@ on:
         required: true
         type: choice
         options:
+          - cpp-dylib
           - swift-dylib
           - objc-dylib
           - theos-tweak
           - framework
+
       output_format:
         description: 'Output Format'
         required: true
@@ -32,7 +35,83 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Install Theos (if needed)
+      - name: Prepare build directory
+        run: mkdir -p build
+
+      - name: Install CMake
+        if: inputs.project_type == 'cpp-dylib'
+        run: brew install cmake
+
+      - name: Compile C/C++ Dylib
+        if: inputs.project_type == 'cpp-dylib'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p build
+
+          if [ -f src/CMakeLists.txt ]; then
+            cmake -S src -B cmake-build \
+              -DCMAKE_SYSTEM_NAME=iOS \
+              -DCMAKE_OSX_SYSROOT="$SDK" \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=ON
+
+            cmake --build cmake-build --config Release
+
+            find cmake-build -type f -name "*.dylib" \
+              -exec cp {} build/ \;
+
+          else
+            mkdir -p objects
+
+            while IFS= read -r -d '' file; do
+              name="$(basename "$file")"
+              xcrun --sdk iphoneos clang \
+                -c "$file" \
+                -arch arm64 \
+                -isysroot "$SDK" \
+                -mios-version-min=14.0 \
+                -Isrc \
+                -o "objects/${name}.o"
+            done < <(find src -type f -name "*.c" -print0)
+
+            while IFS= read -r -d '' file; do
+              name="$(basename "$file")"
+              xcrun --sdk iphoneos clang++ \
+                -c "$file" \
+                -arch arm64 \
+                -isysroot "$SDK" \
+                -mios-version-min=14.0 \
+                -std=c++17 \
+                -Isrc \
+                -o "objects/${name}.o"
+            done < <(find src -type f \( -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" \) -print0)
+
+            if ! compgen -G "objects/*.o" > /dev/null; then
+              echo "No C/C++ source files found"
+              exit 1
+            fi
+
+            xcrun --sdk iphoneos clang++ \
+              -dynamiclib \
+              -arch arm64 \
+              -isysroot "$SDK" \
+              -mios-version-min=14.0 \
+              objects/*.o \
+              -install_name @rpath/liboutput.dylib \
+              -o build/liboutput.dylib
+          fi
+
+          if ! compgen -G "build/*.dylib" > /dev/null; then
+            echo "Build did not produce a dylib"
+            exit 1
+          fi
+
+      - name: Install Theos
         if: inputs.project_type == 'theos-tweak'
         run: |
           brew install ldid
@@ -50,7 +129,6 @@ jobs:
           swiftc -emit-library -o liboutput.dylib *.swift \
             -target arm64-apple-ios14.0 \
             -sdk $(xcrun --sdk iphoneos --show-sdk-path)
-          mkdir -p ../build
           mv liboutput.dylib ../build/
 
       - name: Compile Objective-C Dylib
@@ -59,36 +137,20 @@ jobs:
           cd src
           M_FILES=$(find . \( -name "*.m" -o -name "*.mm" \) -type f)
           C_FILES=$(find . -name "*.c" -type f)
-          clang++ -dynamiclib -fobjc-arc -o liboutput.dylib \
-          $M_FILES $C_FILES \
-          -arch arm64 -arch arm64e \
-          -isysroot $(xcrun --sdk iphoneos --show-sdk-path) \
-          -mios-version-min=14.0 \
-          -std=c++17 \
-          -framework Foundation \
-          -framework UIKit \
-          -framework AVFoundation \
-          -framework CoreGraphics \
-          -framework QuartzCore \
-          -framework Security \
-          -lobjc \
-          -install_name @rpath/liboutput.dylib \
-          -Wl,-dead_strip
-                mkdir -p ../build
-                mv liboutput.dylib ../build/
 
-      - name: Install ldid
-        if: inputs.project_type == 'swift-dylib' || inputs.project_type == 'objc-dylib'
-        run: |
-          curl -LO https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64
-          chmod +x ldid_macosx_x86_64
-          sudo mv ldid_macosx_x86_64 /usr/local/bin/ldid
+          clang++ -dynamiclib -fobjc-arc \
+            -o liboutput.dylib \
+            $M_FILES $C_FILES \
+            -arch arm64 \
+            -isysroot $(xcrun --sdk iphoneos --show-sdk-path) \
+            -mios-version-min=14.0 \
+            -std=c++17 \
+            -framework Foundation \
+            -framework UIKit \
+            -lobjc \
+            -install_name @rpath/liboutput.dylib
 
-      - name: Sign Dylib with ldid
-        if: inputs.project_type == 'swift-dylib' || inputs.project_type == 'objc-dylib'
-        run: |
-          cd build
-          ldid -S liboutput.dylib
+          mv liboutput.dylib ../build/
 
       - name: Compile Theos Tweak
         if: inputs.project_type == 'theos-tweak'
@@ -97,7 +159,7 @@ jobs:
           cd src
           make
           mkdir -p ../build
-          find .theos/obj -name "*.dylib" | head -1 | xargs -I{} cp {} ../build/liboutput.dylib 2>/dev/null || true
+          find .theos/obj -name "*.dylib" -exec cp {} ../build/ \;
           cp packages/*.deb ../build/ 2>/dev/null || true
 
       - name: Compile Framework
@@ -109,14 +171,18 @@ jobs:
             -configuration Release \
             -derivedDataPath ../build \
             build
+
           mkdir -p ../build/frameworks
           cp -R ../build/Build/Products/Release-iphoneos/*.framework ../build/frameworks/
 
       - name: Create DEB package
         if: inputs.output_format == 'deb-only' || inputs.output_format == 'both'
         run: |
+          brew install dpkg
+
           mkdir -p deb-package/DEBIAN
           mkdir -p deb-package/Library/MobileSubstrate/DynamicLibraries
+
           cat > deb-package/DEBIAN/control << EOF
           Package: com.example.dylib
           Name: Compiled Dylib
@@ -127,12 +193,12 @@ jobs:
           Author: User
           Section: Tweaks
           EOF
-          if [ -f build/liboutput.dylib ]; then
-            cp build/liboutput.dylib deb-package/Library/MobileSubstrate/DynamicLibraries/
+
+          if compgen -G "build/*.dylib" > /dev/null; then
+            cp build/*.dylib deb-package/Library/MobileSubstrate/DynamicLibraries/
           fi
-          dpkg-deb -Zxz -b deb-package output.deb
-          mkdir -p build
-          mv output.deb build/
+
+          dpkg-deb -Zxz -b deb-package build/output.deb
 
       - name: Upload Dylib
         if: inputs.output_format == 'dylib-only' || inputs.output_format == 'both'
@@ -140,6 +206,7 @@ jobs:
         with:
           name: compiled-dylib
           path: build/*.dylib
+          if-no-files-found: error
 
       - name: Upload DEB
         if: inputs.output_format == 'deb-only' || inputs.output_format == 'both'
@@ -147,6 +214,7 @@ jobs:
         with:
           name: compiled-deb
           path: build/*.deb
+          if-no-files-found: error
 
       - name: Upload Framework
         if: inputs.project_type == 'framework'
